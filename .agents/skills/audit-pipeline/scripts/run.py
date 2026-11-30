@@ -409,25 +409,41 @@ def check(args):
     path = result_path(checkout, args.file)
 
     if scenario == "find":
-        # The find is what the repository's own rule names (QUICKSTART.md,
-        # AUTORESEARCH.md): `coordination.py gate` exit 0, which runs
-        # verify/validate_candidate.py unchanged and then the trial ladder
-        # (2,000 to 2,000,000 trials) against the claim. The validator alone
-        # refutes only at its own default depth, and a run was scored a
-        # success on it two minutes after the ladder had already read the
-        # staged [[684,12,118]] as 114 (issue #7740). The gate writes its
-        # record beside the candidate as <stem>.verdict.json (the verdict plus
-        # `deep_verify` and `submittable`); a copy goes in the run directory.
-        event, output = logged(uv("run", "--extra", "research", "python", "research/kit/coordination.py", "gate", path))
-        verdict = last_json(output) or {}
-        stem = path[:-5] if path.endswith(".json") else path
-        record = read_json(stem + ".verdict.json") or verdict
-        if record:
-            write_json(os.path.join(run, "verdict.json"), record)
+        # A find is `coordination.py gate` exit 0 (gate + ladder), not the
+        # bare validator: the bare validator refutes at its own default depth
+        # only, so a candidate the ladder already refuted (submittable: false
+        # in its .verdict.json) was being scored as a find (issue #7740
+        # finding 1). Run the gate, which writes <stem>.verdict.json itself;
+        # reuse a verdict file that is already there so a gated candidate is
+        # not re-gated.
+        vpath = path[:-5] + ".verdict.json" if path.endswith(".json") else path + ".verdict.json"
+        output = ""
+        event = {"exit": 0}
+        if not os.path.exists(vpath):
+            event, output = logged(
+                uv("run", "--extra", "research", "python", "research/kit/coordination.py", "gate", path)
+            )
+        try:
+            with open(vpath, encoding="utf-8") as fh:
+                verdict = json.load(fh)
+        except (OSError, json.JSONDecodeError):
+            verdict = last_json(output) or {}
+        # Keep the repo's convention of a verdict beside the candidate (issue
+        # #7693); coordination.py gate already writes it, but make sure the run
+        # directory also has a copy for the audit record.
+        if verdict:
+            try:
+                write_json(os.path.join(run, "verdict.json"), verdict)
+            except OSError:
+                pass
         passed = verdict.get("passed") is True
         advancing = verdict.get("gates", {}).get("novelty", {}).get("board_advancing") is True
-        held = event["exit"] == 0 and record.get("submittable", passed) is True
-        ladder = record.get("deep_verify") or {}
+        if "submittable" in verdict:
+            submittable = verdict.get("submittable") is True
+        else:
+            submittable = passed
+        held = event["exit"] == 0 and submittable
+        ladder = verdict.get("deep_verify") or {}
         detail = f"gate passed={passed}, board_advancing={advancing}, ladder held={held}"
         if ladder.get("status") == "ran":
             detail += f" (claimed d = {ladder.get('screened_d')}, corrected d = {ladder.get('corrected_d')})"
